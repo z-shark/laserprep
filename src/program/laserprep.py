@@ -267,7 +267,15 @@ def load(path):
     texts = texts_of(doc)
     is_asm = any(re.search(r'\bСБ\b|сборочн|складальн', t or '', re.I) for t in texts)
     prims = [scale_prim(p, sc) for p in prims_of(lay, doc)]
-    return dict(path=path, doc=doc, prims=prims, scale=sc, scale_votes=nv, scales=allsc, texts=texts,
+    tpts = []
+    for e in iter_flat(lay):
+        if e.dxftype() in ('TEXT', 'MTEXT'):
+            try:
+                ip = e.dxf.insert
+                tpts.append((ip.x * sc, ip.y * sc))
+            except Exception:
+                pass
+    return dict(path=path, doc=doc, prims=prims, scale=sc, scale_votes=nv, scales=allsc, texts=texts, tpts=tpts,
                 is_asm=is_asm, n=n, name=os.path.splitext(os.path.basename(path))[0])
 
 
@@ -372,10 +380,11 @@ def faces(lines):
         return []
 
 
-def main_view(prims):
-    """Знаходить головний вид деталі: найбільший замкнутий контур (не рамка аркуша)."""
+def main_view(prims, tpts=()):
+    """Знаходить головний вид деталі: найбільший замкнутий контур, усередині якого
+    не лежать інші види (такий контур — рамка аркуша)."""
     vis = [p for p in prims if not p['hid']]
-    best = None
+    cands = []
     for idx in clusters(vis):
         if len(idx) < 3:
             continue
@@ -386,10 +395,36 @@ def main_view(prims):
         u = unary_union(fs)
         if u.geom_type != 'Polygon':
             u = max(u.geoms, key=lambda g: g.area)
-        outer = Polygon(u.exterior)
+        cands.append((Polygon(u.exterior), ps))
+    best = None
+    for outer, ps in cands:
+        inside = sum(1 for o2, _ in cands if o2 is not outer and outer.contains(o2.representative_point())
+                     and o2.area < 0.6 * outer.area)
+        # рамка аркуша: прямокутник, усередині якого інші види і надписи штампа
+        is_rect = abs(outer.area - outer.envelope.area) < 0.01 * outer.envelope.area
+        ntxt = sum(1 for x, y in tpts if outer.contains(Point(x, y)))
+        if inside >= 1 and is_rect and ntxt >= 5:
+            continue
         if best is None or outer.area > best[0].area:
             best = (outer, ps)
     return best
+
+
+DIAM_RE = re.compile(r'(?:%%[cC]|Ø|∅|\\U\+2205|⌀)\s*(\d+(?:[.,]\d+)?)')
+
+
+def revolved_diameter(part, outer):
+    """Тіло обертання, намальоване тільки в розрізі: вузький вид, довга сторона = розмір «Ø»."""
+    x0, y0, x1, y1 = outer.bounds
+    a, b = sorted((x1 - x0, y1 - y0))
+    if a > 0.4 * b:
+        return None
+    for t in part.get('texts', []):
+        for m in DIAM_RE.finditer(t or ''):
+            d = float(m.group(1).replace(',', '.'))
+            if abs(d - b) < 0.6:
+                return d
+    return None
 
 
 def on_ring(p, ring, tol=0.05):
@@ -419,7 +454,7 @@ def stamp_thickness(texts):
 def view_thickness(part):
     """Товщина з бокового виду: вузький прямокутник, довга сторона якого = габарит деталі."""
     try:
-        pv = main_view(part['prims'])
+        pv = main_view(part['prims'], part.get('tpts', ()))
         if not pv:
             return None
         x0, y0, x1, y1 = pv[0].bounds
@@ -667,20 +702,29 @@ def vertex_feats(prims):
 
 # ───────────────────────── класифікація ─────────────────────────
 def build(part, asm, T_mm, S, log):
-    pv = main_view(part['prims'])
+    pv = main_view(part['prims'], part.get('tpts', ()))
     if not pv:
         raise RuntimeError('Не вдалося знайти контур деталі на кресленні ' + part['name'])
     outer, vprims = pv
+    rev_d = revolved_diameter(part, outer)
+    if rev_d:
+        R = rev_d / 2
+        circ = dict(t='C', c=(0.0, 0.0), r=R, layer='LP', hid=False)
+        outer = Point(0, 0).buffer(R, quad_segs=90)
+        vprims = [circ]
+        part = dict(part, prims=[circ])
+        log(f'  Деталь — диск Ø{rev_d:g} (на кресленні тільки розріз).')
     W = outer.bounds
     ring = outer.exterior
     shrink = outer.buffer(-0.2)
 
-    ext = [p for p in vprims if on_ring(p, ring)]
+    ext = [p for p in vprims if on_ring(p, ring)] if not rev_d else list(vprims)
     big = outer.buffer(0.2)
     inner = [p for p in part['prims'] if not p['hid'] and p not in ext and big.contains(to_line(p))]
     # кола деталі — всі видимі й невидимі в межах контуру
     allpart = [p for p in part['prims'] if outer.buffer(0.2).contains(Point(*p.get('c', p.get('a'))))]
-    circles = [dict(c=p['c'], r=p['r'], src='деталювання', hid=p['hid']) for p in allpart if p['t'] == 'C']
+    circles = [dict(c=p['c'], r=p['r'], src='деталювання', hid=p['hid']) for p in allpart
+               if p['t'] == 'C' and p not in ext]
     thread_arcs = [p for p in allpart if p['t'] == 'A' and 250 <= arc_span(p) <= 290]
     inner_nc = [p for p in inner if p['t'] != 'C' and not (p['t'] == 'A' and 250 <= arc_span(p) <= 290)]
 
@@ -705,6 +749,9 @@ def build(part, asm, T_mm, S, log):
             tree, _ = make_tree(ap)
             b, r = find_view(pf, af)
             Ts = [x[1] for x in r[:30]] + bbox_candidates(outer, ap)
+            if rev_d:
+                Ts += [(0.0, False, q['c'][0], q['c'][1]) for q in ap
+                       if q['t'] == 'C' and not q['hid'] and abs(q['r'] - rev_d / 2) < 0.3]
             evals = []
             for T in Ts:
                 cov = coverage(T, samples, tree)
@@ -763,6 +810,11 @@ def build(part, asm, T_mm, S, log):
         for f in faces([to_line(q) for q in lines_only + arcsl] + ring_l):
             if f.area < 20 or f.area > 0.5 * outer.area:
                 continue
+            # окрема деталь має власний контур; область, яку відрізала одна лінія від краю нашої деталі, — ні
+            per = f.exterior.length
+            ring_len = f.exterior.intersection(ring.buffer(0.3)).length if per else 0
+            if per and ring_len / per > 0.35:
+                continue
             mem_arcs = [q for q in arcsl if f.exterior.buffer(0.05).contains(to_line(q))]
             mem_lines = [q for q in lines_only if f.exterior.buffer(0.05).contains(to_line(q))]
             if not mem_lines:
@@ -794,6 +846,12 @@ def build(part, asm, T_mm, S, log):
             return any(math.dist((x, y), o['c']) < TOL and abs(o['r'] - q['r']) < 0.06 for o in cs)
         if all(_same(q) for q in cs):
             asm_info['mirror_tie'] = False
+    if asm_info is not None and rev_d and asm_info.get('T') is not None and aprims_used:
+        cx, cy = apply(asm_info['T'], 0, 0)
+        R = rev_d / 2
+        st = sorted({round(2 * q['r'], 1) for q in aprims_used if q['t'] == 'C'
+                     and math.dist(q['c'], (cx, cy)) < 0.5 and 0.6 * R < q['r'] < 1.6 * R and abs(q['r'] - R) > 0.3})
+        asm_info['stacked'] = st
     if asm_info is not None:
         asm_info['foreign'] = len(foreign)
         asm_info['foreign_holes'] = foreign_holes
@@ -846,6 +904,9 @@ def build(part, asm, T_mm, S, log):
             bigger = [b for b in bigger if abs(b - h['thread']) > 0.05]
         h['extra'] = bigger
         holes.append(h)
+
+    if rev_d and not any(math.dist(h['c'], (0, 0)) < 0.1 for h in holes):
+        holes.append(dict(c=(0.0, 0.0), d=0, src='центр диска', thread=None, extra=[], moved=None, center=True))
 
     # замкнуті внутрішні контури (вікна, пази)
     loops = []
@@ -908,7 +969,9 @@ def decide(model, T_mm, S):
     for h in model['holes']:
         D = h['d']
         exc = any(abs(D - x) < 0.06 for x in cut_d)
-        if h['thread']:
+        if h.get('center'):
+            act, why = 'mark', 'центр для токарної обробки'
+        elif h['thread']:
             act, why = 'mark', f'різьба M{h["thread"]:g}'
         elif exc:
             act, why = 'cut', 'вказано: різати'
@@ -1053,7 +1116,7 @@ def draw_preview(model, plan, S, T_mm, title, path):
         if it['kind'] == 'hole':
             hh = it['h']
             x, y = hh['c'][0] - x0, hh['c'][1] - y0
-            lab = f'M{hh["thread"]:g}' if hh['thread'] else f'Ø{hh["d"]:g}'
+            lab = 'центр' if hh.get('center') else f'M{hh["thread"]:g}' if hh['thread'] else f'Ø{hh["d"]:g}'
             for d in hh['extra']:
                 ax.add_patch(plt.Circle((x, y), d / 2, fill=False, ec=GREY, ls='--', lw=0.8))
             if it['act'] == 'cut':
@@ -1120,6 +1183,10 @@ def report(part, asm, model, plan, cnt, T_mm, S, outdir, files):
         a = model['asm']
         if a and a.get('T') is not None:
             L.append(f'Вид деталі на збиральному кресленні знайдено (контур збігся на {int(round(100 * a.get("cov", 0)))}%).')
+            if a.get('stacked'):
+                warn.insert(0, 'НЕ ВПЕВНЕНА: на збиральному на одній осі з цим диском є інші диски (' +
+                            ', '.join(f'Ø{d:g}' for d in a['stacked']) + '). Їхні отвори могли потрапити в цей файл, '
+                            'а власні отвори диска — бути закриті. Перевірте отвори по кресленню вручну.')
             if a.get('foreign') and a.get('foreign_holes'):
                 fh = a.get('foreign_holes') or {}
                 warn.append('На збиральному в межах цієї деталі намальовані інші деталі (накладаються на неї). '
@@ -1145,7 +1212,8 @@ def report(part, asm, model, plan, cnt, T_mm, S, outdir, files):
     for it in plan:
         if it['kind'] == 'hole':
             h = it['h']
-            key = (('M%g' % h['thread']) if h['thread'] else ('Ø%g' % h['d']), it['act'], it['why'], h['src'])
+            key = ('центр' if h.get('center') else ('M%g' % h['thread']) if h['thread'] else ('Ø%g' % h['d']),
+                   it['act'], it['why'], h['src'])
             rows[key].append(h)
     actname = {'cut': 'РІЗАТИ', 'mark': 'розмітити', 'engrave': 'гравіювати контур'}
     for (lab, act, why, src), hs in sorted(rows.items(), key=lambda kv: (kv[0][1], kv[0][0])):
